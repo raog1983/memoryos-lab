@@ -1,0 +1,94 @@
+name: Experimento MemoryOS com LLM
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Modelo OpenAI para os dois bracos
+        required: true
+        default: gpt-4.1-mini
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memoryos-llm
+  cancel-in-progress: false
+
+jobs:
+  experimento:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: memory_poc
+          POSTGRES_PASSWORD: disposable_poc_only
+          POSTGRES_DB: memory_poc
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U memory_poc -d memory_poc"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verificar chave configurada
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          if not os.getenv("OPENAI_API_KEY"):
+              raise SystemExit("Configure o repository secret OPENAI_API_KEY. Nenhuma chamada de IA foi feita.")
+          print("Secret configurado; acesso a API sera verificado na execucao.")
+          PY
+      - name: Instalar dependencias
+        run: python -m pip install -r memory_os_poc/requirements.txt
+      - name: Validar banco antes do agente
+        working-directory: memory_os_poc
+        env:
+          DATABASE_URL: postgresql://memory_poc:disposable_poc_only@localhost:5432/memory_poc
+        run: python run_integration.py
+      - name: Executar uma rodada de comparacao
+        working-directory: memory_os_poc
+        env:
+          DATABASE_URL: postgresql://memory_poc:disposable_poc_only@localhost:5432/memory_poc
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ inputs.model }}
+        run: python compare_experiment.py --repeats 1
+      - name: Publicar resumo
+        if: always()
+        working-directory: memory_os_poc
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          p=Path("comparison_results/summary.json")
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              if not p.exists():
+                  f.write("Execucao sem resumo final. Consulte logs e resultados parciais.\n")
+              else:
+                  d=json.loads(p.read_text())
+                  f.write("Comparacao exploratoria; nao demonstra superioridade comercial.\n\n")
+                  f.write("| Braco | Casos | Acao correta | Resposta correta | Citacao antiga | Citacao sem suporte |\n")
+                  f.write("|---|---:|---:|---:|---:|---:|\n")
+                  for r in d["runs"]:
+                      f.write(f'| {r["mode"]} | {r["n"]} | {r["decision_correct"]} | {r["answer_correct"]} | {r["stale_cited"]} | {r["unsupported_citation"]} |\n')
+          PY
+      - name: Salvar resultados completos e parciais
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: experimento-memoryos-llm
+          path: |
+            memory_os_poc/integration_results.json
+            memory_os_poc/comparison_results/
+          if-no-files-found: warn
+          retention-days: 7
